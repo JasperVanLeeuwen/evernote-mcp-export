@@ -173,3 +173,23 @@ Acceptance criteria:
   comes back empty at first.
 - `verify_export.py --server` reports no mismatch for a notebook whose count
   comes back zero at first.
+
+### US-12 — Handle notes the server cannot return
+
+**As an** Evernote user with a note the server cannot return, **I want** it
+recorded once and then left alone **so that** every update does not report the
+same failure, while I still keep what can be known about the note.
+
+Background: for some notes `get_note` returns null. A placeholder ("stub")
+sidecar marked `_unreadable: true` stands in for them.
+
+Acceptance criteria:
+- When `get_note` returns no note during `export` or `update`, a stub is written:
+  a `.json` sidecar with id, title, notebookId, timestamps, the search snippet and
+  `_unreadable: true`, plus an `.enex` whose body says the content is unavailable.
+  The note is added once to `_manifest/unreadable-notes.json`, counted as
+  unreadable (not failed) and marked done.
+- `update` leaves a stub alone while its `updatedAt` matches the listing, even if
+  the stub has no notebookId, and says how many known-unreadable notes it skipped.
+- If an unreadable note's `updatedAt` changes, `update` tries it again; if the
+  server now returns it, the real note replaces the stub.
