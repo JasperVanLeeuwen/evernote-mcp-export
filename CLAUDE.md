@@ -21,9 +21,11 @@ and not duplicated here.
 ## Testing
 
 Tests are `unittest.TestCase` classes run via pytest (`testpaths = ["tests"]`).
-They use fakes (e.g. `FakeMCP` in `tests/test_security_and_config.py`) instead of
-the network, so the whole suite runs offline. Keep it that way — **no test should
-require auth or a live server.**
+They use fakes (e.g. `FakeMCP` in `tests/test_security_and_config.py`, and
+`ServerMCP` in `tests/test_update.py`, which can also simulate the real server's
+flakiness: empty listings, trashed and unreadable notes) instead of the network,
+so the whole suite runs offline. Keep it that way — **no test should require auth
+or a live server.** Install pytest with `pip install -e ".[dev]"`.
 
 ```powershell
 python -m pytest                                                 # all tests

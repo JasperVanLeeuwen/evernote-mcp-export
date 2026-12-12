@@ -7,24 +7,28 @@ Standalone, stdlib-only. Implements the MCP OAuth 2.1 flow the server advertises
   - Authorization Code + PKCE (S256), public client (no client secret)
   - Streamable HTTP transport for JSON-RPC
 
-Usage (Python 3.14 on Windows):
+Usage (Python 3.10+):
   python evernote_export.py login     # one-time: opens browser, stores token
   python evernote_export.py tools     # discovery: list the server's tools + schemas
-  python evernote_export.py export     # export all notes + notebook/tag metadata
-  python evernote_export.py update     # fetch only new/changed notes into an existing export
-                                       #   (--prune also removes notes deleted in Evernote)
+  python evernote_export.py export    # export all notes + notebook/tag metadata (resumable)
+  python evernote_export.py update    # fetch only new/changed notes into an existing export
+                                      #   (--prune also removes notes deleted in Evernote)
+  python evernote_export.py cleanup   # delete everything under the output directory
+  --no-attachments                    # (export/update) skip downloading attachment bytes
 
-Output goes to ./evernote-export/ :
-  _manifest/notebooks.json   full notebook list (incl. stacks)
-  _manifest/tags.json        flat tag list (+ hierarchy IF the server exposes parents)
-  _manifest/notes-index.json every note's guid/title/notebook
-  <stack>/<notebook>/<title>-<id>.enex   one valid ENEX per note
-  <stack>/<notebook>/<title>-<id>.json   full structured metadata sidecar (lossless)
+Output goes to ./evernote-export/ (override with EVERNOTE_EXPORT_DIR):
+  _manifest/notebooks.json            full notebook list (incl. stacks)
+  _manifest/tags.json                 flat tag list as returned by the server
+  _manifest/tag-hierarchy.json        tag tree rebuilt from parentId edges on notes
+  _manifest/notes-index.json          every note's id/title/notebook/updatedAt
+  _manifest/unreadable-notes.json     notes get_note cannot return (kept as stubs)
+  <stack>/<notebook>/<title>-<id>.enex                       one valid ENEX per note
+  <stack>/<notebook>/<title>-<id>.json                       lossless metadata sidecar
+  <stack>/<notebook>/<title>-<id>_attachments/<hash8>_<name> attachment bytes
 
-NOTE ON TAG HIERARCHY: ENEX flattens tags. This script writes tags.json from whatever
-the server returns; if a tag object includes a parent/parentGuid field, the hierarchy is
-preserved there. Run `tools` + inspect one get_note result to confirm field names, then
-adjust FIELD MAPPING below if needed.
+ENEX flattens tags; the hierarchy lives in tag-hierarchy.json. Tool names are the
+FIELD MAPPING constants below: if the server's API changes, run `tools` and adjust
+them. See README.md ("How it works") for the design notes.
 """
 
 import base64
