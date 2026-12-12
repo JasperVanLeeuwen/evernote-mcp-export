@@ -93,3 +93,83 @@ Acceptance criteria:
 Acceptance criteria:
 - `cleanup` removes everything under the configured output directory (manifest,
   `.enex`/`.json`, attachments).
+
+### US-8 — Update an existing export incrementally
+
+**As an** Evernote user with an earlier export, **I want** to download only the
+notes that were added or changed since then **so that** keeping my copy current
+takes minutes instead of a full re-export.
+
+Acceptance criteria:
+- `update` always re-enumerates notes per notebook (ignores the cached
+  `notes-index.json`) and writes the fresh index.
+- A note is fetched only if it has no local `.json` sidecar, or its `updatedAt`
+  (compared to the second) or `notebookId` differs from the sidecar's.
+  Unchanged notes cost no `get_note` call.
+- When a changed note is re-fetched, its old `.enex`, `.json` and `_attachments/`
+  are removed first, so a renamed or moved note leaves no stale duplicate.
+- Local notes no longer present in the account are reported; they are removed
+  only when `--prune` is passed.
+- `update` on an empty output directory behaves like a full export.
+
+### US-9 — Never mistake a flaky listing for deleted notes
+
+**As an** Evernote user, **I want** the tool to double-check before it treats a
+note as gone **so that** a server hiccup during listing never makes me lose a
+local copy or miss new notes.
+
+Background: the server's `search_notes` sometimes returns zero hits for a
+notebook that has notes, with no error.
+
+Acceptance criteria:
+- During enumeration (both `export` and `update`), a notebook whose page comes
+  back empty is re-queried up to `ENUM_EMPTY_RETRIES` times, with a pause, before
+  it is accepted as empty (or as finished, mid-paging).
+- In `update`, every local note absent from the listing is checked with
+  `get_note` before it is called deleted:
+  - trashed on the server (`active` false or `deleted` set) → reported as deleted,
+    removed with `--prune`;
+  - still active → it is added to the index and handled like any listed note
+    (fetched if changed), never reported as deleted or pruned;
+  - the check fails → reported as unconfirmed and kept, even with `--prune`.
+
+### US-10 — Download attachments from signed links
+
+**As an** Evernote user, **I want** every attachment saved, whichever way the
+server hands it out, **so that** my export holds my PDFs and images, not just
+references to them.
+
+Background: `get_attachment` now returns a short-lived signed `downloadUrl`
+(5 minutes) instead of a resource `uri`, and the old code skipped it silently.
+
+Acceptance criteria:
+- A `downloadUrl` is fetched with a plain GET (no `Authorization` header: the
+  bearer token is never sent to the storage host) and its bytes are saved as
+  `<hash8>_<name>`.
+- The resource `uri` (read via `resources/read`) is still supported.
+- Saved bytes must match the resource's MD5 `hash`; a mismatch is not saved.
+- Any attachment that is not saved (no link, HTTP error, hash mismatch) is
+  reported with the note id, hash prefix and a reason; when the server answered
+  with a message instead of a link, the reason includes that message. The signed
+  URL itself is never printed.
+- `get_attachment` intermittently answers with an error message instead of a
+  link, so any failure other than a hash mismatch is retried up to
+  `ATTACH_RETRIES` times, with a growing pause, each time with a fresh link.
+
+### US-11 — Every tool sees the same, reliable listing
+
+**As an** Evernote user, **I want** repair and verify to list my notes as
+carefully as export does **so that** a server hiccup cannot make repair skip a
+missing note or make verify report a false mismatch.
+
+Acceptance criteria:
+- Notes are enumerated per notebook by one shared function,
+  `evernote_export.list_notes`, used by `export`, `update` and
+  `repair_missing.py`; it carries the empty-page retry from US-9.
+- Server note counts come from one shared function,
+  `evernote_export.count_notes`, used by `verify_export.py --server`; a zero
+  count is re-queried up to `ENUM_EMPTY_RETRIES` times before it is believed.
+- `repair_missing.py` still finds and fetches a missing note whose notebook
+  comes back empty at first.
+- `verify_export.py --server` reports no mismatch for a notebook whose count
+  comes back zero at first.
