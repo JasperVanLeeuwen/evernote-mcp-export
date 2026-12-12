@@ -23,6 +23,7 @@ class ServerMCP:
     trashed = {}          # noteId -> payload of a note in the trash (not listed)
     unlisted = {}         # noteId -> active note the listing fails to return
     empty_responses = {}  # notebookId -> how many more times search returns []
+    unreadable = set()    # listed noteIds for which get_note returns null
     instances = []
 
     def __init__(self, token):
@@ -47,13 +48,16 @@ class ServerMCP:
             if self.empty_responses.get(nb, 0) > 0:
                 self.empty_responses[nb] -= 1
                 return {"hits": [], "isLastPage": True, "totalResultCount": 0}
-            hits = [{"noteId": n["id"], "title": n["title"],
-                     "updatedAt": n["updatedAt"], "notebookId": n["notebookId"]}
+            hits = [{"noteId": n["id"], "title": n["title"], "snippet": "snip " + n["title"],
+                     "createdAt": n["createdAt"], "updatedAt": n["updatedAt"],
+                     "notebookId": n["notebookId"]}
                     for n in self.notes.values() if n["notebookId"] == nb]
             return {"hits": hits[arguments.get("startIndex", 0):],
                     "isLastPage": True, "totalResultCount": len(hits)}
         if name == evernote_export.T_NOTE:
             nid = arguments["noteId"]
+            if nid in self.unreadable:
+                return None
             for pool in (self.notes, self.trashed, self.unlisted):
                 if nid in pool:
                     return dict(pool[nid])
@@ -84,15 +88,21 @@ def trashed_note(nid, title):
     return n
 
 
-def write_local(out, folder, nid, title, updated, nb="nb1", attachments=False):
+def write_local(out, folder, nid, title, updated, nb="nb1", attachments=False,
+                stub=False):
     """Write an already-exported note the way an earlier export left it
-    (sidecars from the live server use `updated`, not `updatedAt`)."""
+    (sidecars from the live server use `updated`, not `updatedAt`). A `stub`
+    mimics the hand-made placeholder for an unreadable note: no notebookId."""
     d = os.path.join(out, *folder)
     os.makedirs(d, exist_ok=True)
     base = f"{title}-{nid[:8]}"
+    side = {"id": nid, "title": title, "updated": updated, "notebookId": nb,
+            "content": "old"}
+    if stub:
+        side = {"id": nid, "title": title, "updatedAt": updated,
+                "content": "unavailable", "_unreadable": True}
     with open(os.path.join(d, base + ".json"), "w", encoding="utf-8") as f:
-        json.dump({"id": nid, "title": title, "updated": updated,
-                   "notebookId": nb, "content": "old"}, f)
+        json.dump(side, f)
     with open(os.path.join(d, base + ".enex"), "w", encoding="utf-8") as f:
         f.write("<en-export/>")
     if attachments:
@@ -114,6 +124,7 @@ class UpdateTests(unittest.TestCase):
         ServerMCP.trashed = {}
         ServerMCP.unlisted = {}
         ServerMCP.empty_responses = {}
+        ServerMCP.unreadable = set()
         ServerMCP.instances = []
         self.sleeps = []
 
@@ -291,6 +302,71 @@ class UpdateTests(unittest.TestCase):
 
         self.assertTrue(os.path.exists(gone + ".json"))
         self.assertIn("unconfirmed", printed)
+
+    # --- US-12: notes the server cannot return --------------------------------
+
+    def read_json(self, *parts):
+        with open(self.path(*parts), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_unreadable_note_gets_a_stub_not_a_failure(self):
+        ServerMCP.notes = {"bad00000": server_note("bad00000", "Bad", "2024-01-01T00:00:00Z")}
+        ServerMCP.unreadable = {"bad00000"}
+
+        printed = self.run_update_capture()
+
+        stub = self.read_json("Stack", "Notebook", "Bad-bad00000.json")
+        self.assertTrue(stub["_unreadable"])
+        self.assertEqual(stub["notebookId"], "nb1")
+        self.assertEqual(stub["updatedAt"], "2024-01-01T00:00:00Z")
+        self.assertIn("snip Bad", stub["content"])
+        self.assertTrue(os.path.exists(self.path("Stack", "Notebook", "Bad-bad00000.enex")))
+        self.assertEqual([u["noteId"] for u in self.read_json("_manifest", "unreadable-notes.json")],
+                         ["bad00000"])
+        with open(self.path("_manifest", "_done.txt"), encoding="utf-8") as f:
+            self.assertIn("bad00000", f.read())
+        self.assertIn("Failed=0", printed)
+        self.assertIn("Unreadable=1", printed)
+
+    def test_unreadable_list_is_not_duplicated(self):
+        ServerMCP.notes = {"bad00000": server_note("bad00000", "Bad", "2024-01-01T00:00:00Z")}
+        ServerMCP.unreadable = {"bad00000"}
+        with open(self.path("_manifest", "unreadable-notes.json"), "w", encoding="utf-8") as f:
+            json.dump([{"noteId": "bad00000", "title": "Bad"}], f)
+
+        self.run_update()
+
+        self.assertEqual(len(self.read_json("_manifest", "unreadable-notes.json")), 1)
+
+    def test_known_stub_is_left_alone(self):
+        ServerMCP.notes = {"bad00000": server_note("bad00000", "Bad", "2024-01-01T00:00:00Z")}
+        ServerMCP.unreadable = {"bad00000"}
+        write_local(self.out, ["Stack", "Notebook"], "bad00000", "Bad",
+                    "2024-01-01T00:00:00.000Z", stub=True)
+
+        printed = self.run_update_capture()
+
+        self.assertEqual(ServerMCP.fetched(), [])
+        self.assertIn("1 known-unreadable", printed)
+
+    def test_stub_is_retried_when_note_changes_and_replaced_if_readable(self):
+        ServerMCP.notes = {"bad00000": server_note("bad00000", "Bad", "2024-06-01T00:00:00Z")}
+        write_local(self.out, ["Stack", "Notebook"], "bad00000", "Bad",
+                    "2024-01-01T00:00:00Z", stub=True)
+
+        self.run_update()
+
+        note = self.read_json("Stack", "Notebook", "Bad-bad00000.json")
+        self.assertEqual(note["content"], "body")
+        self.assertNotIn("_unreadable", note)
+
+    def test_export_also_writes_stub(self):
+        ServerMCP.notes = {"bad00000": server_note("bad00000", "Bad", "2024-01-01T00:00:00Z")}
+        ServerMCP.unreadable = {"bad00000"}
+
+        self._run(evernote_export.do_export)
+
+        self.assertTrue(self.read_json("Stack", "Notebook", "Bad-bad00000.json")["_unreadable"])
 
     def test_main_dispatches_update_with_prune(self):
         with mock.patch.object(evernote_export, "do_update") as upd, \

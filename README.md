@@ -38,8 +38,10 @@ required — the venv just keeps the interpreter isolated.
 ```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-python -m pip install -e .
+python -m pip install -e .           # or -e ".[dev]" to also get pytest for the tests
 ```
+
+Run the tests with `python -m pytest` (they are offline and need no login).
 
 ## Usage
 
@@ -133,6 +135,7 @@ evernote-export/
     notes-index.json        every note's id/title/notebook/updatedAt (the enumeration cache)
     _done.txt               ledger of note ids fully exported (drives restart)
     _tag_nodes.json         persisted tag graph (drives restart)
+    unreadable-notes.json   notes the server cannot return (each kept as a stub)
   <stack>/<notebook>/<title>-<id>.enex    one valid ENEX per note
   <stack>/<notebook>/<title>-<id>.json    full structured metadata sidecar (lossless)
   <stack>/<notebook>/<title>-<id>_attachments/<hash8>_<name>   attachment bytes
@@ -213,6 +216,11 @@ alongside `html` without changing the driver.
   missed it; it is added back to the index and handled like any listed note. Check
   failed → reported as unconfirmed and always kept. `update` is also restartable: notes
   already brought up to date compare equal on the next run.
+- **Unreadable notes.** For a few notes `get_note` returns null. Instead of a
+  failure, the export writes a stub (`.json` with `_unreadable: true`, title,
+  dates, notebook and the search snippet; plus an `.enex`) and records the note in
+  `_manifest/unreadable-notes.json`. `update` leaves a stub alone until the note's
+  `updatedAt` changes, then tries again.
 - **Attachments.** `get_attachment` returns either a short-lived signed
   `downloadUrl` (fetched with a plain GET, deliberately without the bearer token)
   or a resource `uri` read via `resources/read`; both are handled. Bytes are

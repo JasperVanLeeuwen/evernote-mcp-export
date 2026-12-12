@@ -599,8 +599,43 @@ def _scan_local_notes(out_dir):
                     "title": note.get("title"),
                     "updated": note.get("updatedAt") or note.get("updated"),
                     "notebookId": note.get("notebookId") or note.get("notebookGuid"),
+                    "unreadable": bool(note.get("_unreadable")),
                 }
     return local
+
+
+UNREADABLE_FILE = "_manifest/unreadable-notes.json"
+
+
+def _unreadable_stub(hit):
+    """Stand-in sidecar for a note get_note cannot return, built from its search
+    hit (the search index still has title, dates and a snippet)."""
+    snippet = hit.get("snippet") or ""
+    content = ('<!DOCTYPE en-note SYSTEM "http://xml.evernote.com/pub/enml2.dtd"><en-note>'
+               '<div>[BODY UNAVAILABLE: get_note returned null on the server. '
+               'Snippet from search index below.]</div>'
+               f'<div>{_xml(snippet)}</div></en-note>')
+    return {"id": hit.get("noteId") or hit.get("guid"), "title": hit.get("title"),
+            "createdAt": hit.get("createdAt"), "updatedAt": hit.get("updatedAt"),
+            "notebookId": hit.get("notebookId"), "content": content,
+            "_unreadable": True, "_snippet": snippet, "tags": []}
+
+
+def _record_unreadable(hit, nb_map):
+    """Add a note to _manifest/unreadable-notes.json once."""
+    path = os.path.join(get_output_dir(), UNREADABLE_FILE)
+    entries = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            entries = json.load(f)
+    gid = hit.get("noteId") or hit.get("guid")
+    if any(e.get("noteId") == gid for e in entries):
+        return
+    entries.append({"noteId": gid, "title": hit.get("title"),
+                    "reason": "get_note returned null (server-side unreadable)",
+                    "notebook": nb_map.get(hit.get("notebookId"), {}).get("label"),
+                    "snippet": hit.get("snippet")})
+    _dump(UNREADABLE_FILE, entries)
 
 
 def _remove_note_files(base):
@@ -770,13 +805,17 @@ def _run_export(update, prune=False):
                   f"found them by checking each directly.")
             _dump("_manifest/notes-index.json", notes_index)
 
-        todo, new, changed = [], 0, 0
+        todo, new, changed, known_unreadable = [], 0, 0, 0
         for n in notes_index:
             gid = n.get("noteId") or n.get("guid")
             loc = local.get(gid)
+            listed_updated = n.get("updatedAt") or n.get("updated")
             if loc is None:
                 new += 1
-            elif (not _same_second(n.get("updatedAt") or n.get("updated"), loc["updated"])
+            elif loc["unreadable"] and _same_second(listed_updated, loc["updated"]):
+                known_unreadable += 1   # stub stays until the note changes (US-12)
+                continue
+            elif (not _same_second(listed_updated, loc["updated"])
                   or n.get("notebookId") != loc["notebookId"]):
                 changed += 1
             else:
@@ -785,6 +824,9 @@ def _run_export(update, prune=False):
         print(f"Update: {new} new, {changed} changed, "
               f"{len(notes_index) - new - changed} unchanged, "
               f"{len(deleted)} deleted from the account.")
+        if known_unreadable:
+            print(f"  ({known_unreadable} known-unreadable notes left as stubs until they "
+                  f"change; see _manifest/unreadable-notes.json)")
         for gid, loc in sorted(unconfirmed.items(), key=lambda kv: kv[1]["base"]):
             print(f"  ? unconfirmed (could not check on the server, kept): "
                   f"{loc['title']!r} ({os.path.relpath(loc['base'], out_dir)})")
@@ -804,12 +846,16 @@ def _run_export(update, prune=False):
         todo = [n for n in notes_index if (n.get("noteId") or n.get("guid")) not in done]
     print(f"Exporting {len(todo)} notes ({len(done)} already done, "
           f"attachments={'on' if WITH_ATTACHMENTS else 'off'})...")
-    written = failed = attach = 0
+    written = failed = attach = unreadable = 0
     for i, n in enumerate(todo, 1):
         gid = n.get("noteId") or n.get("guid")
         try:
             note = mcp.call(T_NOTE, {"noteId": gid})
-            if not isinstance(note, dict):
+            stub = note is None   # the server cannot return this note (US-12)
+            if stub:
+                note = _unreadable_stub(n)
+                _record_unreadable(n, nb_map)
+            elif not isinstance(note, dict):
                 raise SystemExit(f"unexpected get_note payload "
                                  f"({type(note).__name__}): {str(note)[:120]}")
             for tg in (note.get("tags") or []):
@@ -828,12 +874,16 @@ def _run_export(update, prune=False):
                 f.write(_build_enex(note))
             with open(os.path.join(folder, base + ".json"), "w", encoding="utf-8") as f:
                 json.dump(note, f, indent=2, ensure_ascii=False)
-            if WITH_ATTACHMENTS:
+            if WITH_ATTACHMENTS and not stub:
                 attach += _download_attachments(mcp, note, folder, base)
             if gid not in done:
                 _mark_done(gid)   # ledger only after ALL files for this note are written
             done.add(gid)
-            written += 1
+            if stub:
+                unreadable += 1
+                print(f"  ? {gid}: server returned no note; wrote an unreadable stub")
+            else:
+                written += 1
         except SystemExit as e:
             print(f"  ! {gid}: {e}")
             failed += 1
@@ -863,7 +913,7 @@ def _run_export(update, prune=False):
     with_parent = sum(1 for n in tag_nodes.values() if n.get("parentId"))
     print(f"\nTag hierarchy: {len(tag_nodes)} tags, {with_parent} with a parent "
           f"-> _manifest/tag-hierarchy.json")
-    print(f"Done. Written={written} Failed={failed} Attachments={attach} "
+    print(f"Done. Written={written} Failed={failed} Unreadable={unreadable} Attachments={attach} "
           f"(total exported={len(done)})\nOutput: {out_dir}")
 
 
