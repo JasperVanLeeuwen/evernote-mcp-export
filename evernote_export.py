@@ -11,6 +11,8 @@ Usage (Python 3.14 on Windows):
   python evernote_export.py login     # one-time: opens browser, stores token
   python evernote_export.py tools     # discovery: list the server's tools + schemas
   python evernote_export.py export     # export all notes + notebook/tag metadata
+  python evernote_export.py update     # fetch only new/changed notes into an existing export
+                                       #   (--prune also removes notes deleted in Evernote)
 
 Output goes to ./evernote-export/ :
   _manifest/notebooks.json   full notebook list (incl. stacks)
@@ -73,6 +75,10 @@ MIN_INTERVAL   = 1.0 / RATE_LIMIT_RPS   # min seconds between requests
 MAX_RETRIES    = 5                      # retries on 429 / 502 / 503 / 504
 HTTP_TIMEOUT   = 20                     # per-request timeout (s); short so hiccups recover fast
 WITH_ATTACHMENTS = True                 # download attachment bytes (toggle: --no-attachments)
+ENUM_EMPTY_RETRIES = 3                  # re-queries of an empty notebook page before accepting it
+ENUM_RETRY_DELAY = 2.0                  # seconds; pause grows per retry (2, 4, 6)
+ATTACH_RETRIES = 3                      # extra tries per attachment, each with a fresh link
+ATTACH_RETRY_DELAY = 2.0                # seconds; pause grows per retry (2, 4, 6)
 DONE_FILE      = "_manifest/_done.txt"        # ledger of completed note ids (restart)
 TAGNODES_FILE  = "_manifest/_tag_nodes.json"  # persisted tag graph (restart)
 
@@ -500,34 +506,142 @@ def _download_attachments(mcp, note, folder, base):
         h = r.get("hash")
         if not h:
             continue
-        try:
-            ga = mcp.call("get_attachment", {"noteId": note.get("id"), "hash": h})
-            uri = ga.get("uri") if isinstance(ga, dict) else None
-            if not uri and isinstance(ga, dict):
-                for it in ga.get("content", []):
-                    if it.get("uri"):
-                        uri = it["uri"]
-                        break
-            if not uri:
-                continue
-            blob = None
-            for c in mcp.read_resource(uri):
-                if c.get("blob"):
-                    blob = c["blob"]
-                    break
-            if blob is None:
-                continue
-            os.makedirs(adir, exist_ok=True)
-            fname = _safe(r.get("name") or f"attachment_{idx}", 100)
-            with open(os.path.join(adir, f"{h[:8]}_{fname}"), "wb") as f:
-                f.write(base64.b64decode(blob))
-            saved += 1
-        except SystemExit as e:
-            print(f"    ! attachment {h[:8]} on {note.get('id')}: {e}")
+        data, reason = None, None
+        for attempt in range(ATTACH_RETRIES + 1):   # each try gets a fresh link
+            if attempt:
+                time.sleep(ATTACH_RETRY_DELAY * attempt)
+            try:
+                data, reason = _fetch_attachment_bytes(mcp, note.get("id"), h)
+            except SystemExit as e:
+                data, reason = None, _scrub_urls(str(e))
+            if data is not None:
+                if _is_md5(h) and hashlib.md5(data).hexdigest() != h.lower():
+                    data, reason = None, "hash mismatch (corrupt download)"
+                break   # saved, or corrupt: retrying would not help
+        if data is None:
+            print(f"    ! attachment {h[:8]} on {note.get('id')}: {reason}")
+            continue
+        os.makedirs(adir, exist_ok=True)
+        fname = _safe(r.get("name") or f"attachment_{idx}", 100)
+        with open(os.path.join(adir, f"{h[:8]}_{fname}"), "wb") as f:
+            f.write(data)
+        saved += 1
     return saved
 
 
+def _scrub_urls(text, maxlen=200):
+    """Drop URLs (signed links are credentials) and cap length, for log reasons."""
+    return re.sub(r"https?://\S+", "<url>", text)[:maxlen]
+
+
+def _is_md5(h):
+    return bool(re.fullmatch(r"[0-9a-fA-F]{32}", h))
+
+
+def _fetch_attachment_bytes(mcp, note_id, h):
+    """Return (bytes, None) or (None, reason). get_attachment answers either with a
+    short-lived signed `downloadUrl` (fetched with a plain GET: the bearer token is
+    never sent to the storage host) or with a resource `uri` for resources/read.
+    The signed URL is a credential, so it never appears in a reason."""
+    ga = mcp.call("get_attachment", {"noteId": note_id, "hash": h})
+    items = [ga] + list(ga.get("content") or []) if isinstance(ga, dict) else []
+    url = next((it["downloadUrl"] for it in items
+                if isinstance(it, dict) and it.get("downloadUrl")), None)
+    uri = next((it["uri"] for it in items
+                if isinstance(it, dict) and it.get("uri")), None)
+    if url:
+        try:
+            status, _, body = _http("GET", url)
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            return None, f"download failed ({type(e).__name__})"
+        if status != 200:
+            return None, f"download failed (HTTP {status})"
+        return body, None
+    if uri:
+        for c in mcp.read_resource(uri):
+            if c.get("blob"):
+                return base64.b64decode(c["blob"]), None
+        return None, "resource had no data"
+    if isinstance(ga, str) and ga.strip():
+        return None, f"no download link; server said: {_scrub_urls(ga.strip())}"
+    return None, "no download link"
+
+
+def _write_done(ids):
+    with open(os.path.join(get_output_dir(), DONE_FILE), "w", encoding="utf-8") as f:
+        f.writelines(gid + "\n" for gid in sorted(ids))
+
+
+def _scan_local_notes(out_dir):
+    """Map note id -> {base, title, updated, notebookId} from existing .json sidecars.
+
+    `base` is the sidecar path without extension, so base+".enex" and
+    base+"_attachments" locate the note's other files."""
+    local = {}
+    manifest = os.path.join(out_dir, "_manifest")
+    for root, dirs, files in os.walk(out_dir):
+        if os.path.normcase(root) == os.path.normcase(manifest):
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if not d.endswith("_attachments")]
+        for fn in files:
+            if not fn.endswith(".json"):
+                continue
+            path = os.path.join(root, fn)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    note = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(note, dict) and note.get("id"):
+                local[note["id"]] = {
+                    "base": path[:-len(".json")],
+                    "title": note.get("title"),
+                    "updated": note.get("updatedAt") or note.get("updated"),
+                    "notebookId": note.get("notebookId") or note.get("notebookGuid"),
+                }
+    return local
+
+
+def _remove_note_files(base):
+    for ext in (".json", ".enex"):
+        if os.path.exists(base + ext):
+            os.remove(base + ext)
+    if os.path.isdir(base + "_attachments"):
+        shutil.rmtree(base + "_attachments")
+
+
+def _search_page(mcp, nb_gid, start):
+    """One page of a notebook's notes. The server sometimes returns zero hits for
+    a notebook that has notes (US-9), so an empty page is re-queried, with a
+    growing pause, before it is accepted."""
+    for attempt in range(ENUM_EMPTY_RETRIES + 1):
+        page = mcp.call(T_NOTES, {"query": f'nbGuid:"{nb_gid}"',
+                                  "maxResults": 100, "startIndex": start})
+        hits = page.get("hits", []) if isinstance(page, dict) else (page or [])
+        if hits:
+            break
+        if attempt < ENUM_EMPTY_RETRIES:
+            time.sleep(ENUM_RETRY_DELAY * (attempt + 1))
+    return page, hits
+
+
+def _same_second(a, b):
+    ta, tb = _enex_ts(a), _enex_ts(b)
+    return ta is not None and ta == tb
+
+
 def do_export():
+    """Full export; a re-run resumes, skipping note ids in the done ledger (US-2/3)."""
+    _run_export(update=False)
+
+
+def do_update(prune=False):
+    """Incremental update: fetch only new/changed notes (US-8)."""
+    _run_export(update=True, prune=prune)
+
+
+def _run_export(update, prune=False):
     out_dir = get_output_dir()
     mcp = MCP(get_access_token())
     mcp.initialize()
@@ -535,7 +649,7 @@ def do_export():
 
     done = _load_done()             # note ids already fully exported
     tag_nodes = _load_tag_nodes()   # persisted across restarts -> full hierarchy
-    if done:
+    if done and not update:
         print(f"Resuming: {len(done)} notes already exported; they will be skipped.")
 
     # 1. Notebooks (+ stacks)
@@ -565,9 +679,10 @@ def do_export():
 
     # 3. Enumerate notes PER NOTEBOOK. The server caps global search_notes paging
     #    at ~1000 results, so a single empty query misses notes; paging within each
-    #    notebook (nbGuid:"...") avoids the cap. Cached so restarts skip this.
+    #    notebook (nbGuid:"...") avoids the cap. Cached so export restarts skip
+    #    this; update always re-enumerates to see new/changed/deleted notes.
     idx_path = os.path.join(out_dir, "_manifest", "notes-index.json")
-    if os.path.exists(idx_path):
+    if os.path.exists(idx_path) and not update:
         with open(idx_path, encoding="utf-8") as f:
             notes_index = json.load(f)
         print(f"Using cached notes-index ({len(notes_index)} notes); "
@@ -579,9 +694,7 @@ def do_export():
             nb_gid = nb.get("notebookId") or nb.get("guid")
             start, cnt = 0, 0
             while True:
-                page = mcp.call(T_NOTES, {"query": f'nbGuid:"{nb_gid}"',
-                                          "maxResults": 100, "startIndex": start})
-                hits = page.get("hits", []) if isinstance(page, dict) else (page or [])
+                page, hits = _search_page(mcp, nb_gid, start)
                 if not hits:
                     break
                 for h in hits:
@@ -603,8 +716,70 @@ def do_export():
         _dump("_manifest/notes-index.json", notes_index)
         print(f"Total notes enumerated: {len(notes_index)}")
 
-    # 4. Fetch + write each note; skip already-done ids (restartable)
-    todo = [n for n in notes_index if (n.get("noteId") or n.get("guid")) not in done]
+    # 4. Decide what to fetch. Full export: every id not in the done ledger
+    #    (restartable). Update: ids with no local sidecar, or whose updatedAt or
+    #    notebook differs from it; local notes gone from the account are deleted.
+    local = {}
+    if update:
+        local = _scan_local_notes(out_dir)
+        # A listing can silently miss notes (US-9), so confirm every local note
+        # absent from it with get_note before calling it deleted.
+        listed = {n.get("noteId") or n.get("guid") for n in notes_index}
+        deleted, unconfirmed, rescued = {}, {}, 0
+        for gid, loc in local.items():
+            if gid in listed:
+                continue
+            try:
+                note = mcp.call(T_NOTE, {"noteId": gid})
+            except SystemExit:
+                note = None
+            if not isinstance(note, dict):
+                unconfirmed[gid] = loc
+            elif note.get("active") is False or note.get("deleted"):
+                deleted[gid] = loc
+            else:   # still live: the listing missed it
+                notes_index.append({"noteId": gid, "title": note.get("title"),
+                                    "updatedAt": note.get("updatedAt") or note.get("updated"),
+                                    "notebookId": note.get("notebookId")
+                                                  or note.get("notebookGuid")})
+                rescued += 1
+        if rescued:
+            print(f"  WARNING: the listing missed {rescued} live notes; "
+                  f"found them by checking each directly.")
+            _dump("_manifest/notes-index.json", notes_index)
+
+        todo, new, changed = [], 0, 0
+        for n in notes_index:
+            gid = n.get("noteId") or n.get("guid")
+            loc = local.get(gid)
+            if loc is None:
+                new += 1
+            elif (not _same_second(n.get("updatedAt") or n.get("updated"), loc["updated"])
+                  or n.get("notebookId") != loc["notebookId"]):
+                changed += 1
+            else:
+                continue
+            todo.append(n)
+        print(f"Update: {new} new, {changed} changed, "
+              f"{len(notes_index) - new - changed} unchanged, "
+              f"{len(deleted)} deleted from the account.")
+        for gid, loc in sorted(unconfirmed.items(), key=lambda kv: kv[1]["base"]):
+            print(f"  ? unconfirmed (could not check on the server, kept): "
+                  f"{loc['title']!r} ({os.path.relpath(loc['base'], out_dir)})")
+        for gid, loc in sorted(deleted.items(), key=lambda kv: kv[1]["base"]):
+            rel = os.path.relpath(loc["base"], out_dir)
+            if prune:
+                _remove_note_files(loc["base"])
+                print(f"  - removed: {loc['title']!r} ({rel})")
+            else:
+                print(f"  - deleted in Evernote, kept locally: {loc['title']!r} ({rel})")
+        if deleted and prune:
+            done -= set(deleted)
+            _write_done(done)
+        elif deleted:
+            print("  (run `update --prune` to remove these local copies)")
+    else:
+        todo = [n for n in notes_index if (n.get("noteId") or n.get("guid")) not in done]
     print(f"Exporting {len(todo)} notes ({len(done)} already done, "
           f"attachments={'on' if WITH_ATTACHMENTS else 'off'})...")
     written = failed = attach = 0
@@ -623,6 +798,8 @@ def do_export():
             meta = nb_map.get(nb_gid, {"label": "_unknown_notebook", "stack": None})
             stack = _safe(meta["stack"]) if meta["stack"] else "_no_stack"
             folder = os.path.join(out_dir, stack, _safe(meta["label"]))
+            if gid in local:   # replace the old copy (it may be renamed/moved)
+                _remove_note_files(local[gid]["base"])
             os.makedirs(folder, exist_ok=True)
             base = f"{_safe(note.get('title','Untitled'))}-{gid[:8]}"
             with open(os.path.join(folder, base + ".enex"), "w", encoding="utf-8") as f:
@@ -631,7 +808,8 @@ def do_export():
                 json.dump(note, f, indent=2, ensure_ascii=False)
             if WITH_ATTACHMENTS:
                 attach += _download_attachments(mcp, note, folder, base)
-            _mark_done(gid)   # ledger only after ALL files for this note are written
+            if gid not in done:
+                _mark_done(gid)   # ledger only after ALL files for this note are written
             done.add(gid)
             written += 1
         except SystemExit as e:
@@ -719,6 +897,8 @@ def main():
         do_tools()
     elif cmd == "export":
         do_export()
+    elif cmd == "update":
+        do_update(prune="--prune" in args[1:])
     elif cmd == "cleanup":
         do_cleanup()
     else:

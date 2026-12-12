@@ -20,7 +20,7 @@ login, granted once in the browser.
 
 | File | Purpose |
 | --- | --- |
-| `evernote_export.py` | Main tool: OAuth login, tool discovery, the full export, and cleanup. |
+| `evernote_export.py` | Main tool: OAuth login, tool discovery, the full export, incremental update, and cleanup. |
 | `verify_export.py` | Checks the export for completeness & soundness (local, plus optional live server reconciliation). |
 | `repair_missing.py` | Re-fetches any notes/attachments the export missed. Safe to re-run. |
 | `convert_export.py` | Converts the export into other formats (currently HTML). Offline, no auth. |
@@ -66,6 +66,8 @@ python evernote_export.py tools
 
 # 3. Full export -> ./evernote-export/
 python evernote_export.py export
+#    Later, to bring an existing export up to date (new + changed notes only):
+python evernote_export.py update
 
 # 4. Confirm the export is complete and intact.
 python verify_export.py            # local checks only
@@ -84,6 +86,22 @@ python evernote_export.py cleanup
 
 Flag: `python evernote_export.py export --no-attachments` skips downloading
 attachment bytes (metadata is still recorded).
+
+### Keeping an existing export current
+
+```powershell
+python evernote_export.py update           # fetch only new + changed notes
+python evernote_export.py update --prune   # ...and remove local copies of notes deleted in Evernote
+```
+
+`update` always re-lists the account (the cached `notes-index.json` is ignored
+and rewritten), then compares each note's `updatedAt` and notebook against the
+existing `.json` sidecar. Only new or changed notes are fetched; a changed note's
+old `.enex`/`.json`/attachments are replaced, so renamed or moved notes leave no
+duplicates. Notes deleted in Evernote (confirmed one by one with the server) are
+listed, and removed only with `--prune`.
+`export`, by contrast, only resumes: it skips any note id already in `_done.txt`,
+so it never picks up edits.
 
 The cleanup command removes everything under the configured output directory
 (including `_manifest/`, exported `.enex`/`.json` files, and downloaded
@@ -112,7 +130,7 @@ evernote-export/
     notebooks.json          full notebook list (incl. stacks)
     tags.json               flat tag list as returned by the server
     tag-hierarchy.json      tags + reconstructed parent/child tree + path strings
-    notes-index.json        every note's id/title/notebook (the enumeration cache)
+    notes-index.json        every note's id/title/notebook/updatedAt (the enumeration cache)
     _done.txt               ledger of note ids fully exported (drives restart)
     _tag_nodes.json         persisted tag graph (drives restart)
   <stack>/<notebook>/<title>-<id>.enex    one valid ENEX per note
@@ -173,10 +191,34 @@ alongside `html` without changing the driver.
   refreshes the token mid-run on a `401`.
 - **Enumeration is per-notebook.** The server caps global `search_notes` paging at
   ~1000 results, so the export pages within each notebook (`nbGuid:"..."`) to avoid
-  silently missing notes. The result is cached to `notes-index.json` — delete that
-  file to force re-enumeration.
+  silently missing notes. The server sometimes returns zero hits for a notebook
+  that does have notes, without an error, so an empty page is re-queried up to
+  `ENUM_EMPTY_RETRIES` times (pausing 2, 4, 6 s) before it is accepted.
+  `export` caches the result to `notes-index.json` and
+  reuses it on re-runs (delete it to force re-enumeration); `update` always
+  re-enumerates and rewrites it.
 - **Restartable.** Completed note ids are appended to `_manifest/_done.txt`, so a
-  re-run skips finished notes and resumes where it stopped.
+  re-run of `export` skips finished notes and resumes where it stopped. Because it
+  keys on id only, `export` never re-fetches a note that was edited later.
+- **Incremental update.** `update` scans the existing `.json` sidecars (id,
+  `updated`/`updatedAt`, `notebookId`) and compares them with the fresh index,
+  timestamps to the second. Only new or differing notes get a `get_note` call; the
+  old files of a re-fetched note are removed just before the new ones are written,
+  so a failed fetch keeps the old copy. A local note absent from the listing is
+  not assumed deleted: it is checked with `get_note`. Trashed → reported, and
+  deleted by `--prune` (also dropped from `_done.txt`). Still active → the listing
+  missed it; it is added back to the index and handled like any listed note. Check
+  failed → reported as unconfirmed and always kept. `update` is also restartable: notes
+  already brought up to date compare equal on the next run.
+- **Attachments.** `get_attachment` returns either a short-lived signed
+  `downloadUrl` (fetched with a plain GET, deliberately without the bearer token)
+  or a resource `uri` read via `resources/read`; both are handled. Bytes are
+  checked against the resource's MD5 `hash`. `get_attachment` intermittently
+  answers with an error message instead of a link, so a failed download is retried
+  up to `ATTACH_RETRIES` times (pausing 2, 4, 6 s), each with a fresh link; a hash
+  mismatch is not retried. Anything not saved is printed as `! attachment <hash8> on
+  <note>: <reason>` (including the server's message, never a URL), and
+  `repair_missing.py` can fetch it later.
 - **Tag hierarchy** is rebuilt by aggregating `parentId` edges seen across
   individual `get_note` results, then written as both a flat map, path strings, and
   a nested tree.
