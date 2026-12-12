@@ -626,6 +626,51 @@ def _search_page(mcp, nb_gid, start):
     return page, hits
 
 
+def list_notes(mcp, nb_list):
+    """Every note's search hit, enumerated per notebook (the server caps global
+    paging at ~1000), each tagged with its notebookId. Shared by export, update
+    and repair_missing.py (US-11); empty pages are retried (US-9)."""
+    seen_ids, notes_index = set(), []
+    for nb in nb_list:
+        nb_gid = nb.get("notebookId") or nb.get("guid")
+        start, cnt = 0, 0
+        while True:
+            page, hits = _search_page(mcp, nb_gid, start)
+            if not hits:
+                break
+            for h in hits:
+                hid = h.get("noteId") or h.get("guid")
+                if hid and hid not in seen_ids:
+                    seen_ids.add(hid)
+                    h["notebookId"] = nb_gid
+                    notes_index.append(h)
+                    cnt += 1
+            start += len(hits)
+            total = page.get("totalResultCount", 0) if isinstance(page, dict) else 0
+            is_last = page.get("isLastPage") if isinstance(page, dict) else True
+            if is_last or start >= total:
+                break
+        if cnt >= 1000:
+            print(f"  WARNING: {nb.get('label')!r} returned {cnt} (>=1000 cap) "
+                  f"-- may be truncated")
+        print(f"  {nb.get('label')}: {cnt}  (total {len(notes_index)})")
+    return notes_index
+
+
+def count_notes(mcp, query):
+    """Server-side totalResultCount for a search query. A zero is re-queried
+    before it is believed, since the server sometimes answers 0 wrongly (US-11)."""
+    count = 0
+    for attempt in range(ENUM_EMPTY_RETRIES + 1):
+        r = mcp.call(T_NOTES, {"query": query, "maxResults": 1})
+        count = r.get("totalResultCount", 0) if isinstance(r, dict) else 0
+        if count:
+            break
+        if attempt < ENUM_EMPTY_RETRIES:
+            time.sleep(ENUM_RETRY_DELAY * (attempt + 1))
+    return count
+
+
 def _same_second(a, b):
     ta, tb = _enex_ts(a), _enex_ts(b)
     return ta is not None and ta == tb
@@ -689,30 +734,7 @@ def _run_export(update, prune=False):
               f"delete it to re-enumerate.")
     else:
         print("Enumerating notes per notebook...")
-        seen_ids, notes_index = set(), []
-        for nb in nb_list:
-            nb_gid = nb.get("notebookId") or nb.get("guid")
-            start, cnt = 0, 0
-            while True:
-                page, hits = _search_page(mcp, nb_gid, start)
-                if not hits:
-                    break
-                for h in hits:
-                    hid = h.get("noteId") or h.get("guid")
-                    if hid and hid not in seen_ids:
-                        seen_ids.add(hid)
-                        h["notebookId"] = nb_gid
-                        notes_index.append(h)
-                        cnt += 1
-                start += len(hits)
-                total = page.get("totalResultCount", 0) if isinstance(page, dict) else 0
-                is_last = page.get("isLastPage") if isinstance(page, dict) else True
-                if is_last or start >= total:
-                    break
-            if cnt >= 1000:
-                print(f"  WARNING: {nb.get('label')!r} returned {cnt} (>=1000 cap) "
-                      f"-- may be truncated")
-            print(f"  {nb.get('label')}: {cnt}  (total {len(notes_index)})")
+        notes_index = list_notes(mcp, nb_list)
         _dump("_manifest/notes-index.json", notes_index)
         print(f"Total notes enumerated: {len(notes_index)}")
 

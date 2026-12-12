@@ -39,7 +39,11 @@ class ServerMCP:
         if name == evernote_export.T_TAGS:
             return {"hits": []}
         if name == evernote_export.T_NOTES:
-            nb = re.search(r'nbGuid:"([^"]+)"', arguments["query"]).group(1)
+            m = re.search(r'nbGuid:"([^"]+)"', arguments["query"])
+            if not m:   # account-wide count query ("" or intrash:true)
+                pool = self.trashed if "intrash" in arguments["query"] else self.notes
+                return {"hits": [], "totalResultCount": len(pool)}
+            nb = m.group(1)
             if self.empty_responses.get(nb, 0) > 0:
                 self.empty_responses[nb] -= 1
                 return {"hits": [], "isLastPage": True, "totalResultCount": 0}

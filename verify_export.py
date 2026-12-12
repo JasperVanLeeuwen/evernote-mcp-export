@@ -151,8 +151,7 @@ def main():
         m.initialize()
 
         def total(q):
-            r = m.call("search_notes", {"query": q, "maxResults": 1})
-            return r.get("totalResultCount", 0) if isinstance(r, dict) else 0
+            return E.count_notes(m, q)
 
         active = total("")
         trash = total("intrash:true")

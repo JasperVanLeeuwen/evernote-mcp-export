@@ -155,3 +155,21 @@ Acceptance criteria:
 - `get_attachment` intermittently answers with an error message instead of a
   link, so any failure other than a hash mismatch is retried up to
   `ATTACH_RETRIES` times, with a growing pause, each time with a fresh link.
+
+### US-11 — Every tool sees the same, reliable listing
+
+**As an** Evernote user, **I want** repair and verify to list my notes as
+carefully as export does **so that** a server hiccup cannot make repair skip a
+missing note or make verify report a false mismatch.
+
+Acceptance criteria:
+- Notes are enumerated per notebook by one shared function,
+  `evernote_export.list_notes`, used by `export`, `update` and
+  `repair_missing.py`; it carries the empty-page retry from US-9.
+- Server note counts come from one shared function,
+  `evernote_export.count_notes`, used by `verify_export.py --server`; a zero
+  count is re-queried up to `ENUM_EMPTY_RETRIES` times before it is believed.
+- `repair_missing.py` still finds and fetches a missing note whose notebook
+  comes back empty at first.
+- `verify_export.py --server` reports no mismatch for a notebook whose count
+  comes back zero at first.

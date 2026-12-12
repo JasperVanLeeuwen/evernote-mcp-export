@@ -193,7 +193,10 @@ alongside `html` without changing the driver.
   ~1000 results, so the export pages within each notebook (`nbGuid:"..."`) to avoid
   silently missing notes. The server sometimes returns zero hits for a notebook
   that does have notes, without an error, so an empty page is re-queried up to
-  `ENUM_EMPTY_RETRIES` times (pausing 2, 4, 6 s) before it is accepted.
+  `ENUM_EMPTY_RETRIES` times (pausing 2, 4, 6 s) before it is accepted. This
+  listing is one shared function, `list_notes`, used by `export`, `update` and
+  `repair_missing.py`; `verify_export.py --server` counts through `count_notes`,
+  which likewise re-queries a zero before believing it.
   `export` caches the result to `notes-index.json` and
   reuses it on re-runs (delete it to force re-enumeration); `update` always
   re-enumerates and rewrites it.

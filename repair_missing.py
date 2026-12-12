@@ -46,26 +46,12 @@ def main():
         return E._download_attachments(mcp, note, folder, base)
 
     # ---- 1. missing notes ----
-    seen, server_ids = set(), []
-    for nb in nbs:
-        g = nb.get("notebookId") or nb.get("guid")
-        start = 0
-        while True:
-            page = mcp.call("search_notes", {"query": f'nbGuid:"{g}"',
-                                             "maxResults": 100, "startIndex": start})
-            hits = page.get("hits", []) if isinstance(page, dict) else []
-            if not hits:
-                break
-            for h in hits:
-                hid = h.get("noteId") or h.get("guid")
-                if hid and hid not in seen:
-                    seen.add(hid)
-                    server_ids.append((hid, g))
-            start += len(hits)
-            if page.get("isLastPage") or start >= page.get("totalResultCount", 0):
-                break
+    print("[notes] listing notes per notebook...")
+    server_ids = [(h.get("noteId") or h.get("guid"), h["notebookId"])
+                  for h in E.list_notes(mcp, nbs)]
     missing = [(hid, g) for hid, g in server_ids if hid not in disk_ids]
-    print(f"[notes] server active={len(seen)} disk={len(disk_ids)} missing={len(missing)}")
+    print(f"[notes] server active={len(server_ids)} disk={len(disk_ids)} "
+          f"missing={len(missing)}")
     for hid, g in missing:
         note = mcp.call("get_note", {"noteId": hid})
         if not isinstance(note, dict):
