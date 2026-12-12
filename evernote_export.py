@@ -70,8 +70,8 @@ def get_output_dir():
     return os.environ.get("EVERNOTE_EXPORT_DIR", DEFAULT_OUTPUT_DIR)
 
 
-TOKEN_FILE = get_token_file()
-OUT_DIR = get_output_dir()
+# URLError, ConnectionError and TimeoutError are all OSErrors.
+NET_ERRORS = (OSError, http.client.HTTPException)
 
 # Rate limiting: throttle outbound MCP requests and back off on 429/5xx.
 RATE_LIMIT_RPS = 4                      # max requests/second to the server
@@ -328,8 +328,7 @@ class MCP:
             try:
                 status, headers, body = _http("POST", MCP_URL,
                                               headers=self._headers(), json_body=msg)
-            except (urllib.error.URLError, http.client.HTTPException,
-                    ConnectionError, TimeoutError, OSError) as e:
+            except NET_ERRORS as e:
                 self._last = time.time()
                 if attempt < MAX_RETRIES:
                     delay = (2 ** attempt) * 0.5
@@ -453,7 +452,7 @@ def _build_enex(note):
     for tg in (sc.get("tags") or note.get("tags") or []):
         tags.append((tg.get("name") or tg.get("label")) if isinstance(tg, dict) else tg)
     created = _enex_ts(note.get("createdAt") or note.get("created"))
-    updated = _enex_ts(note.get("updatedAt") or note.get("updated"))
+    updated = _enex_ts(_updated(note))
 
     parts = ['<?xml version="1.0" encoding="UTF-8"?>',
              '<!DOCTYPE en-export SYSTEM "http://xml.evernote.com/pub/evernote-export4.dtd">',
@@ -472,6 +471,38 @@ def _build_enex(note):
 def _xml(s):
     return (str(s).replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+# The server and older sidecars spell the same fields differently.
+def _note_id(x):
+    """Id of a search hit (noteId/guid) or a note sidecar (id)."""
+    return x.get("noteId") or x.get("guid") or x.get("id")
+
+
+def _nb_id(nb):
+    """Id of a notebook entry from search_notebooks."""
+    return nb.get("notebookId") or nb.get("guid")
+
+
+def _note_nb(note):
+    """Notebook id of a note."""
+    return note.get("notebookId") or note.get("notebookGuid")
+
+
+def _updated(x):
+    return x.get("updatedAt") or x.get("updated")
+
+
+def _retry(fetch, ok, retries, delay):
+    """Call fetch() until ok(result), at most 1+retries times, pausing delay*k
+    seconds before the k-th retry. Returns the last result."""
+    for attempt in range(retries + 1):
+        if attempt:
+            time.sleep(delay * attempt)
+        result = fetch()
+        if ok(result):
+            break
+    return result
 
 
 def _load_done():
@@ -510,18 +541,17 @@ def _download_attachments(mcp, note, folder, base):
         h = r.get("hash")
         if not h:
             continue
-        data, reason = None, None
-        for attempt in range(ATTACH_RETRIES + 1):   # each try gets a fresh link
-            if attempt:
-                time.sleep(ATTACH_RETRY_DELAY * attempt)
+
+        def fetch():   # each try gets a fresh link
             try:
-                data, reason = _fetch_attachment_bytes(mcp, note.get("id"), h)
+                return _fetch_attachment_bytes(mcp, note.get("id"), h)
             except SystemExit as e:
-                data, reason = None, _scrub_urls(str(e))
-            if data is not None:
-                if _is_md5(h) and hashlib.md5(data).hexdigest() != h.lower():
-                    data, reason = None, "hash mismatch (corrupt download)"
-                break   # saved, or corrupt: retrying would not help
+                return None, _scrub_urls(str(e))
+
+        data, reason = _retry(fetch, lambda r: r[0] is not None,
+                              ATTACH_RETRIES, ATTACH_RETRY_DELAY)
+        if data is not None and _is_md5(h) and hashlib.md5(data).hexdigest() != h.lower():
+            data, reason = None, "hash mismatch (corrupt download)"   # not retried
         if data is None:
             print(f"    ! attachment {h[:8]} on {note.get('id')}: {reason}")
             continue
@@ -556,7 +586,7 @@ def _fetch_attachment_bytes(mcp, note_id, h):
     if url:
         try:
             status, _, body = _http("GET", url)
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        except NET_ERRORS as e:
             return None, f"download failed ({type(e).__name__})"
         if status != 200:
             return None, f"download failed (HTTP {status})"
@@ -576,36 +606,88 @@ def _write_done(ids):
         f.writelines(gid + "\n" for gid in sorted(ids))
 
 
+def iter_export_files(out_dir, ext):
+    """Paths of the note files ending in `ext` under out_dir. `_manifest` and every
+    `*_attachments` folder are skipped, so attachments never pass for notes (US-13)."""
+    manifest = os.path.normcase(os.path.join(out_dir, "_manifest"))
+    for root, dirs, files in os.walk(out_dir):
+        if os.path.normcase(root) == manifest:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if not d.endswith("_attachments")]
+        for fn in files:
+            if fn.endswith(ext):
+                yield os.path.join(root, fn)
+
+
+def iter_local_notes(out_dir):
+    """(path, note) for every readable .json note sidecar; unreadable or
+    id-less files are skipped. Shared by update, repair and verify (US-13)."""
+    for path in iter_export_files(out_dir, ".json"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                note = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(note, dict) and (_note_id(note)):
+            yield path, note
+
+
 def _scan_local_notes(out_dir):
     """Map note id -> {base, title, updated, notebookId} from existing .json sidecars.
 
     `base` is the sidecar path without extension, so base+".enex" and
     base+"_attachments" locate the note's other files."""
     local = {}
-    manifest = os.path.join(out_dir, "_manifest")
-    for root, dirs, files in os.walk(out_dir):
-        if os.path.normcase(root) == os.path.normcase(manifest):
-            dirs[:] = []
-            continue
-        dirs[:] = [d for d in dirs if not d.endswith("_attachments")]
-        for fn in files:
-            if not fn.endswith(".json"):
-                continue
-            path = os.path.join(root, fn)
-            try:
-                with open(path, encoding="utf-8") as f:
-                    note = json.load(f)
-            except (OSError, ValueError):
-                continue
-            if isinstance(note, dict) and note.get("id"):
-                local[note["id"]] = {
-                    "base": path[:-len(".json")],
-                    "title": note.get("title"),
-                    "updated": note.get("updatedAt") or note.get("updated"),
-                    "notebookId": note.get("notebookId") or note.get("notebookGuid"),
-                    "unreadable": bool(note.get("_unreadable")),
-                }
+    for path, note in iter_local_notes(out_dir):
+        local[_note_id(note)] = {
+            "base": path[:-len(".json")],
+            "title": note.get("title"),
+            "updated": _updated(note),
+            "notebookId": _note_nb(note),
+            "unreadable": bool(note.get("_unreadable")),
+        }
     return local
+
+
+def notebook_map(nb_list):
+    """notebookId -> {label, stack}."""
+    return {_nb_id(nb):
+            {"label": nb.get("label") or nb.get("name"), "stack": nb.get("stack")}
+            for nb in nb_list}
+
+
+def fetch_note(mcp, hit, nb_map):
+    """(note, is_stub) for a listed note. When the server cannot return it, an
+    unreadable stub stands in and is recorded in the manifest (US-12)."""
+    note = mcp.call(T_NOTE, {"noteId": _note_id(hit)})
+    if note is None:
+        _record_unreadable(hit, nb_map)
+        return _unreadable_stub(hit), True
+    if not isinstance(note, dict):
+        raise SystemExit(f"unexpected get_note payload "
+                         f"({type(note).__name__}): {str(note)[:120]}")
+    return note, False
+
+
+def write_note(mcp, note, nb_map, old_base=None, attachments=True):
+    """Write a note's .enex and .json (and attachments) into its stack/notebook
+    folder, replacing the copy at `old_base` (it may be renamed or moved).
+    Returns the number of attachments saved."""
+    gid = note.get("id")
+    meta = nb_map.get(_note_nb(note),
+                      {"label": "_unknown_notebook", "stack": None})
+    stack = _safe(meta["stack"]) if meta["stack"] else "_no_stack"
+    folder = os.path.join(get_output_dir(), stack, _safe(meta["label"]))
+    if old_base:
+        _remove_note_files(old_base)
+    os.makedirs(folder, exist_ok=True)
+    base = f"{_safe(note.get('title', 'Untitled'))}-{gid[:8]}"
+    with open(os.path.join(folder, base + ".enex"), "w", encoding="utf-8") as f:
+        f.write(_build_enex(note))
+    with open(os.path.join(folder, base + ".json"), "w", encoding="utf-8") as f:
+        json.dump(note, f, indent=2, ensure_ascii=False)
+    return _download_attachments(mcp, note, folder, base) if attachments else 0
 
 
 UNREADABLE_FILE = "_manifest/unreadable-notes.json"
@@ -619,7 +701,7 @@ def _unreadable_stub(hit):
                '<div>[BODY UNAVAILABLE: get_note returned null on the server. '
                'Snippet from search index below.]</div>'
                f'<div>{_xml(snippet)}</div></en-note>')
-    return {"id": hit.get("noteId") or hit.get("guid"), "title": hit.get("title"),
+    return {"id": _note_id(hit), "title": hit.get("title"),
             "createdAt": hit.get("createdAt"), "updatedAt": hit.get("updatedAt"),
             "notebookId": hit.get("notebookId"), "content": content,
             "_unreadable": True, "_snippet": snippet, "tags": []}
@@ -632,7 +714,7 @@ def _record_unreadable(hit, nb_map):
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             entries = json.load(f)
-    gid = hit.get("noteId") or hit.get("guid")
+    gid = _note_id(hit)
     if any(e.get("noteId") == gid for e in entries):
         return
     entries.append({"noteId": gid, "title": hit.get("title"),
@@ -654,15 +736,12 @@ def _search_page(mcp, nb_gid, start):
     """One page of a notebook's notes. The server sometimes returns zero hits for
     a notebook that has notes (US-9), so an empty page is re-queried, with a
     growing pause, before it is accepted."""
-    for attempt in range(ENUM_EMPTY_RETRIES + 1):
+    def fetch():
         page = mcp.call(T_NOTES, {"query": f'nbGuid:"{nb_gid}"',
                                   "maxResults": 100, "startIndex": start})
-        hits = page.get("hits", []) if isinstance(page, dict) else (page or [])
-        if hits:
-            break
-        if attempt < ENUM_EMPTY_RETRIES:
-            time.sleep(ENUM_RETRY_DELAY * (attempt + 1))
-    return page, hits
+        return page, page.get("hits", []) if isinstance(page, dict) else (page or [])
+
+    return _retry(fetch, lambda r: r[1], ENUM_EMPTY_RETRIES, ENUM_RETRY_DELAY)
 
 
 def list_notes(mcp, nb_list):
@@ -671,14 +750,14 @@ def list_notes(mcp, nb_list):
     and repair_missing.py (US-11); empty pages are retried (US-9)."""
     seen_ids, notes_index = set(), []
     for nb in nb_list:
-        nb_gid = nb.get("notebookId") or nb.get("guid")
+        nb_gid = _nb_id(nb)
         start, cnt = 0, 0
         while True:
             page, hits = _search_page(mcp, nb_gid, start)
             if not hits:
                 break
             for h in hits:
-                hid = h.get("noteId") or h.get("guid")
+                hid = _note_id(h)
                 if hid and hid not in seen_ids:
                     seen_ids.add(hid)
                     h["notebookId"] = nb_gid
@@ -699,15 +778,11 @@ def list_notes(mcp, nb_list):
 def count_notes(mcp, query):
     """Server-side totalResultCount for a search query. A zero is re-queried
     before it is believed, since the server sometimes answers 0 wrongly (US-11)."""
-    count = 0
-    for attempt in range(ENUM_EMPTY_RETRIES + 1):
+    def fetch():
         r = mcp.call(T_NOTES, {"query": query, "maxResults": 1})
-        count = r.get("totalResultCount", 0) if isinstance(r, dict) else 0
-        if count:
-            break
-        if attempt < ENUM_EMPTY_RETRIES:
-            time.sleep(ENUM_RETRY_DELAY * (attempt + 1))
-    return count
+        return r.get("totalResultCount", 0) if isinstance(r, dict) else 0
+
+    return _retry(fetch, bool, ENUM_EMPTY_RETRIES, ENUM_RETRY_DELAY)
 
 
 def _same_second(a, b):
@@ -736,19 +811,41 @@ def _run_export(update, prune=False):
     if done and not update:
         print(f"Resuming: {len(done)} notes already exported; they will be skipped.")
 
-    # 1. Notebooks (+ stacks)
+    nb_list = _fetch_notebooks(mcp)
+    nb_map = notebook_map(nb_list)
+    _fetch_tags(mcp, tag_nodes)
+    notes_index = _load_or_list_notes(mcp, nb_list, use_cache=not update)
+
+    # Full export: every id not in the done ledger (restartable). Update: ids with
+    # no local sidecar, or whose updatedAt or notebook differs from it.
+    if update:
+        local = _scan_local_notes(out_dir)
+        todo = _plan_update(mcp, notes_index, local, done, prune)
+    else:
+        local = {}
+        todo = [n for n in notes_index if _note_id(n) not in done]
+    print(f"Exporting {len(todo)} notes ({len(done)} already done, "
+          f"attachments={'on' if WITH_ATTACHMENTS else 'off'})...")
+    written, failed, unreadable, attach = _export_notes(mcp, todo, nb_map, local,
+                                                        done, tag_nodes)
+    _write_tag_hierarchy(tag_nodes)
+    print(f"Done. Written={written} Failed={failed} Unreadable={unreadable} Attachments={attach} "
+          f"(total exported={len(done)})\nOutput: {out_dir}")
+
+
+def _fetch_notebooks(mcp):
+    """Notebooks (+ stacks), saved to the manifest."""
     print("Fetching notebooks...")
     nbs = mcp.call(T_NOTEBOOKS, {"query": "", "maxResults": 100})
     nb_list = nbs.get("hits", nbs) if isinstance(nbs, dict) else nbs
-    nb_map = {}
-    for nb in nb_list:
-        gid = nb.get("notebookId") or nb.get("guid")
-        nb_map[gid] = {"label": nb.get("label") or nb.get("name"), "stack": nb.get("stack")}
     _dump("_manifest/notebooks.json", nb_list)
     print(f"  {len(nb_list)} notebooks")
+    return nb_list
 
-    # 2. Tags. search_tags gives the complete flat node set (names); per-note
-    #    get_note results carry parentId, which we aggregate below to rebuild the tree.
+
+def _fetch_tags(mcp, tag_nodes):
+    """search_tags gives the complete flat node set (names); per-note get_note
+    results carry parentId, aggregated later to rebuild the tree."""
     print("Fetching tags...")
     try:
         tags = mcp.call(T_TAGS, {"query": "", "maxResults": 100})
@@ -761,125 +858,111 @@ def _run_export(update, prune=False):
     except SystemExit as e:
         print("  (tags fetch skipped:", e, ")")
 
-    # 3. Enumerate notes PER NOTEBOOK. The server caps global search_notes paging
-    #    at ~1000 results, so a single empty query misses notes; paging within each
-    #    notebook (nbGuid:"...") avoids the cap. Cached so export restarts skip
-    #    this; update always re-enumerates to see new/changed/deleted notes.
-    idx_path = os.path.join(out_dir, "_manifest", "notes-index.json")
-    if os.path.exists(idx_path) and not update:
+
+def _load_or_list_notes(mcp, nb_list, use_cache):
+    """Every note's search hit. Cached in notes-index.json so export restarts skip
+    enumeration; update always re-enumerates to see new/changed/deleted notes."""
+    idx_path = os.path.join(get_output_dir(), "_manifest", "notes-index.json")
+    if use_cache and os.path.exists(idx_path):
         with open(idx_path, encoding="utf-8") as f:
             notes_index = json.load(f)
         print(f"Using cached notes-index ({len(notes_index)} notes); "
               f"delete it to re-enumerate.")
-    else:
-        print("Enumerating notes per notebook...")
-        notes_index = list_notes(mcp, nb_list)
-        _dump("_manifest/notes-index.json", notes_index)
-        print(f"Total notes enumerated: {len(notes_index)}")
+        return notes_index
+    print("Enumerating notes per notebook...")
+    notes_index = list_notes(mcp, nb_list)
+    _dump("_manifest/notes-index.json", notes_index)
+    print(f"Total notes enumerated: {len(notes_index)}")
+    return notes_index
 
-    # 4. Decide what to fetch. Full export: every id not in the done ledger
-    #    (restartable). Update: ids with no local sidecar, or whose updatedAt or
-    #    notebook differs from it; local notes gone from the account are deleted.
-    local = {}
-    if update:
-        local = _scan_local_notes(out_dir)
-        # A listing can silently miss notes (US-9), so confirm every local note
-        # absent from it with get_note before calling it deleted.
-        listed = {n.get("noteId") or n.get("guid") for n in notes_index}
-        deleted, unconfirmed, rescued = {}, {}, 0
-        for gid, loc in local.items():
-            if gid in listed:
-                continue
-            try:
-                note = mcp.call(T_NOTE, {"noteId": gid})
-            except SystemExit:
-                note = None
-            if not isinstance(note, dict):
-                unconfirmed[gid] = loc
-            elif note.get("active") is False or note.get("deleted"):
-                deleted[gid] = loc
-            else:   # still live: the listing missed it
-                notes_index.append({"noteId": gid, "title": note.get("title"),
-                                    "updatedAt": note.get("updatedAt") or note.get("updated"),
-                                    "notebookId": note.get("notebookId")
-                                                  or note.get("notebookGuid")})
-                rescued += 1
-        if rescued:
-            print(f"  WARNING: the listing missed {rescued} live notes; "
-                  f"found them by checking each directly.")
-            _dump("_manifest/notes-index.json", notes_index)
 
-        todo, new, changed, known_unreadable = [], 0, 0, 0
-        for n in notes_index:
-            gid = n.get("noteId") or n.get("guid")
-            loc = local.get(gid)
-            listed_updated = n.get("updatedAt") or n.get("updated")
-            if loc is None:
-                new += 1
-            elif loc["unreadable"] and _same_second(listed_updated, loc["updated"]):
-                known_unreadable += 1   # stub stays until the note changes (US-12)
-                continue
-            elif (not _same_second(listed_updated, loc["updated"])
-                  or n.get("notebookId") != loc["notebookId"]):
-                changed += 1
-            else:
-                continue
-            todo.append(n)
-        print(f"Update: {new} new, {changed} changed, "
-              f"{len(notes_index) - new - changed} unchanged, "
-              f"{len(deleted)} deleted from the account.")
-        if known_unreadable:
-            print(f"  ({known_unreadable} known-unreadable notes left as stubs until they "
-                  f"change; see _manifest/unreadable-notes.json)")
-        for gid, loc in sorted(unconfirmed.items(), key=lambda kv: kv[1]["base"]):
-            print(f"  ? unconfirmed (could not check on the server, kept): "
-                  f"{loc['title']!r} ({os.path.relpath(loc['base'], out_dir)})")
-        for gid, loc in sorted(deleted.items(), key=lambda kv: kv[1]["base"]):
-            rel = os.path.relpath(loc["base"], out_dir)
-            if prune:
-                _remove_note_files(loc["base"])
-                print(f"  - removed: {loc['title']!r} ({rel})")
-            else:
-                print(f"  - deleted in Evernote, kept locally: {loc['title']!r} ({rel})")
-        if deleted and prune:
-            done -= set(deleted)
-            _write_done(done)
-        elif deleted:
-            print("  (run `update --prune` to remove these local copies)")
-    else:
-        todo = [n for n in notes_index if (n.get("noteId") or n.get("guid")) not in done]
-    print(f"Exporting {len(todo)} notes ({len(done)} already done, "
-          f"attachments={'on' if WITH_ATTACHMENTS else 'off'})...")
-    written = failed = attach = unreadable = 0
-    for i, n in enumerate(todo, 1):
-        gid = n.get("noteId") or n.get("guid")
+def _check_unlisted(mcp, notes_index, local):
+    """A listing can silently miss notes (US-9), so every local note absent from
+    it is checked with get_note before it is called deleted. Live ones are added
+    back to notes_index. Returns (deleted, unconfirmed), each id -> local entry."""
+    listed = {_note_id(n) for n in notes_index}
+    deleted, unconfirmed, rescued = {}, {}, 0
+    for gid, loc in local.items():
+        if gid in listed:
+            continue
         try:
             note = mcp.call(T_NOTE, {"noteId": gid})
-            stub = note is None   # the server cannot return this note (US-12)
-            if stub:
-                note = _unreadable_stub(n)
-                _record_unreadable(n, nb_map)
-            elif not isinstance(note, dict):
-                raise SystemExit(f"unexpected get_note payload "
-                                 f"({type(note).__name__}): {str(note)[:120]}")
+        except SystemExit:
+            note = None
+        if not isinstance(note, dict):
+            unconfirmed[gid] = loc
+        elif note.get("active") is False or note.get("deleted"):
+            deleted[gid] = loc
+        else:   # still live: the listing missed it
+            notes_index.append({"noteId": gid, "title": note.get("title"),
+                                "updatedAt": _updated(note),
+                                "notebookId": _note_nb(note)})
+            rescued += 1
+    if rescued:
+        print(f"  WARNING: the listing missed {rescued} live notes; "
+              f"found them by checking each directly.")
+        _dump("_manifest/notes-index.json", notes_index)
+    return deleted, unconfirmed
+
+
+def _plan_update(mcp, notes_index, local, done, prune):
+    """The listed notes that are new or changed since the local copy. Reports
+    deletions, and with prune removes their local files."""
+    deleted, unconfirmed = _check_unlisted(mcp, notes_index, local)
+    todo, new, changed, known_unreadable = [], 0, 0, 0
+    for n in notes_index:
+        loc = local.get(_note_id(n))
+        same_time = loc is not None and _same_second(_updated(n), loc["updated"])
+        if loc is None:
+            new += 1
+        elif loc["unreadable"] and same_time:
+            known_unreadable += 1   # stub stays until the note changes (US-12)
+            continue
+        elif not same_time or n.get("notebookId") != loc["notebookId"]:
+            changed += 1
+        else:
+            continue
+        todo.append(n)
+    print(f"Update: {new} new, {changed} changed, "
+          f"{len(notes_index) - new - changed} unchanged, "
+          f"{len(deleted)} deleted from the account.")
+    if known_unreadable:
+        print(f"  ({known_unreadable} known-unreadable notes left as stubs until they "
+              f"change; see _manifest/unreadable-notes.json)")
+    out_dir = get_output_dir()
+    for loc in sorted(unconfirmed.values(), key=lambda loc: loc["base"]):
+        print(f"  ? unconfirmed (could not check on the server, kept): "
+              f"{loc['title']!r} ({os.path.relpath(loc['base'], out_dir)})")
+    for loc in sorted(deleted.values(), key=lambda loc: loc["base"]):
+        rel = os.path.relpath(loc["base"], out_dir)
+        if prune:
+            _remove_note_files(loc["base"])
+            print(f"  - removed: {loc['title']!r} ({rel})")
+        else:
+            print(f"  - deleted in Evernote, kept locally: {loc['title']!r} ({rel})")
+    if deleted and prune:
+        done -= set(deleted)
+        _write_done(done)
+    elif deleted:
+        print("  (run `update --prune` to remove these local copies)")
+    return todo
+
+
+def _export_notes(mcp, todo, nb_map, local, done, tag_nodes):
+    """Fetch and write each note in todo, collecting tag parent edges.
+    Returns (written, failed, unreadable, attachments)."""
+    written = failed = attach = unreadable = 0
+    for i, n in enumerate(todo, 1):
+        gid = _note_id(n)
+        try:
+            note, stub = fetch_note(mcp, n, nb_map)
             for tg in (note.get("tags") or []):
                 if isinstance(tg, dict) and tg.get("id"):
                     tag_nodes[tg["id"]] = {"name": tg.get("name") or tg.get("label"),
                                            "parentId": tg.get("parentId")}
-            nb_gid = note.get("notebookId") or note.get("notebookGuid")
-            meta = nb_map.get(nb_gid, {"label": "_unknown_notebook", "stack": None})
-            stack = _safe(meta["stack"]) if meta["stack"] else "_no_stack"
-            folder = os.path.join(out_dir, stack, _safe(meta["label"]))
-            if gid in local:   # replace the old copy (it may be renamed/moved)
-                _remove_note_files(local[gid]["base"])
-            os.makedirs(folder, exist_ok=True)
-            base = f"{_safe(note.get('title','Untitled'))}-{gid[:8]}"
-            with open(os.path.join(folder, base + ".enex"), "w", encoding="utf-8") as f:
-                f.write(_build_enex(note))
-            with open(os.path.join(folder, base + ".json"), "w", encoding="utf-8") as f:
-                json.dump(note, f, indent=2, ensure_ascii=False)
-            if WITH_ATTACHMENTS and not stub:
-                attach += _download_attachments(mcp, note, folder, base)
+            attach += write_note(mcp, note, nb_map,
+                                 old_base=local.get(gid, {}).get("base"),
+                                 attachments=WITH_ATTACHMENTS and not stub)
             if gid not in done:
                 _mark_done(gid)   # ledger only after ALL files for this note are written
             done.add(gid)
@@ -894,10 +977,13 @@ def _run_export(update, prune=False):
         if i % 50 == 0:
             _save_tag_nodes(tag_nodes)
             print(f"  {i}/{len(todo)} (ok={written} fail={failed} attach={attach})")
+    return written, failed, unreadable, attach
 
-    # 5. Reconstruct tag hierarchy from aggregated parentId edges.
+
+def _write_tag_hierarchy(tag_nodes):
+    """Reconstruct the tag hierarchy from aggregated parentId edges."""
     _save_tag_nodes(tag_nodes)
-    for tid, node in tag_nodes.items():
+    for node in tag_nodes.values():
         pid = node.get("parentId")
         node["parentName"] = tag_nodes.get(pid, {}).get("name") if pid else None
 
@@ -908,17 +994,14 @@ def _run_export(update, prune=False):
         pid = node.get("parentId")
         return (_path(pid, seen + (tid,)) if pid else []) + [node["name"]]
 
-    hierarchy = {
+    _dump("_manifest/tag-hierarchy.json", {
         "flat": tag_nodes,
         "paths": {tid: " / ".join(_path(tid)) for tid in tag_nodes},
         "roots": _build_tree(tag_nodes),
-    }
-    _dump("_manifest/tag-hierarchy.json", hierarchy)
+    })
     with_parent = sum(1 for n in tag_nodes.values() if n.get("parentId"))
     print(f"\nTag hierarchy: {len(tag_nodes)} tags, {with_parent} with a parent "
           f"-> _manifest/tag-hierarchy.json")
-    print(f"Done. Written={written} Failed={failed} Unreadable={unreadable} Attachments={attach} "
-          f"(total exported={len(done)})\nOutput: {out_dir}")
 
 
 def _build_tree(nodes):

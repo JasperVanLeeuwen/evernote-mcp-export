@@ -223,7 +223,11 @@ alongside `html` without changing the driver.
   failure, the export writes a stub (`.json` with `_unreadable: true`, title,
   dates, notebook and the search snippet; plus an `.enex`) and records the note in
   `_manifest/unreadable-notes.json`. `update` leaves a stub alone until the note's
-  `updatedAt` changes, then tries again.
+  `updatedAt` changes, then tries again. `repair_missing.py` writes the same stub.
+- **One view of the disk.** `export`/`update`, `repair_missing.py` and
+  `verify_export.py` share `iter_local_notes` (which skips `_manifest` and every
+  `*_attachments` folder, and corrupt sidecars) and `write_note`, and all honor
+  `EVERNOTE_EXPORT_DIR`.
 - **Attachments.** `get_attachment` returns either a short-lived signed
   `downloadUrl` (fetched with a plain GET, deliberately without the bearer token)
   or a resource `uri` read via `resources/read`; both are handled. Bytes are

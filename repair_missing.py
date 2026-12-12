@@ -15,50 +15,33 @@ import evernote_export as E
 
 
 def main():
+    out_dir = E.get_output_dir()
     mcp = E.MCP(E.get_access_token())
     mcp.initialize()
-    with open(os.path.join(E.OUT_DIR, "_manifest", "notebooks.json"),
+    with open(os.path.join(out_dir, "_manifest", "notebooks.json"),
               encoding="utf-8") as handle:
         nbs = json.load(handle)
-    nb_map = {nb.get("notebookId") or nb.get("guid"):
-              {"label": nb.get("label"), "stack": nb.get("stack")} for nb in nbs}
-
-    json_files = [p for p in glob.glob(os.path.join(E.OUT_DIR, "**", "*.json"),
-                                       recursive=True) if "_manifest" not in p]
-    disk = {}
-    for p in json_files:
-        with open(p, encoding="utf-8") as handle:
-            d = json.load(handle)
-        disk[d.get("id") or d.get("noteId")] = (p, d)
-    disk_ids = set(disk)
-
-    def write_note(note, nb_gid):
-        meta = nb_map.get(note.get("notebookId") or nb_gid,
-                          {"label": "_unknown_notebook", "stack": None})
-        stack = E._safe(meta["stack"]) if meta["stack"] else "_no_stack"
-        folder = os.path.join(E.OUT_DIR, stack, E._safe(meta["label"]))
-        os.makedirs(folder, exist_ok=True)
-        base = f"{E._safe(note.get('title', 'Untitled'))}-{note['id'][:8]}"
-        with open(os.path.join(folder, base + ".enex"), "w", encoding="utf-8") as f:
-            f.write(E._build_enex(note))
-        with open(os.path.join(folder, base + ".json"), "w", encoding="utf-8") as f:
-            json.dump(note, f, indent=2, ensure_ascii=False)
-        return E._download_attachments(mcp, note, folder, base)
+    nb_map = E.notebook_map(nbs)
+    disk = {E._note_id(d): (p, d) for p, d in E.iter_local_notes(out_dir)}
 
     # ---- 1. missing notes ----
     print("[notes] listing notes per notebook...")
-    server_ids = [(h.get("noteId") or h.get("guid"), h["notebookId"])
-                  for h in E.list_notes(mcp, nbs)]
-    missing = [(hid, g) for hid, g in server_ids if hid not in disk_ids]
-    print(f"[notes] server active={len(server_ids)} disk={len(disk_ids)} "
+    hits = E.list_notes(mcp, nbs)
+    missing = [h for h in hits if E._note_id(h) not in disk]
+    print(f"[notes] server active={len(hits)} disk={len(disk)} "
           f"missing={len(missing)}")
-    for hid, g in missing:
-        note = mcp.call("get_note", {"noteId": hid})
-        if not isinstance(note, dict):
-            print(f"   still unreadable: {hid}")
+    for hit in missing:
+        hid = E._note_id(hit)
+        try:
+            note, stub = E.fetch_note(mcp, hit, nb_map)
+        except SystemExit as e:
+            print(f"   ! {hid}: {e}")
             continue
-        n = write_note(note, g)
-        print(f"   fetched: {note.get('title')!r} ({hid[:8]}) +{n} attachments")
+        n = E.write_note(mcp, note, nb_map, attachments=not stub)
+        if stub:
+            print(f"   unreadable, wrote a stub: {note.get('title')!r} ({hid[:8]})")
+        else:
+            print(f"   fetched: {note.get('title')!r} ({hid[:8]}) +{n} attachments")
 
     # ---- 2. missing attachments on existing notes ----
     fixed = 0

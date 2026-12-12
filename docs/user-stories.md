@@ -193,3 +193,19 @@ Acceptance criteria:
   the stub has no notebookId, and says how many known-unreadable notes it skipped.
 - If an unreadable note's `updatedAt` changes, `update` tries it again; if the
   server now returns it, the real note replaces the stub.
+
+### US-13 — Repair and verify see the export the way export does
+
+**As an** Evernote user, **I want** `repair_missing.py` and `verify_export.py`
+to find and write notes exactly as `export`/`update` do **so that** the three
+tools never disagree about what is on disk.
+
+Acceptance criteria:
+- `verify_export.py` and `repair_missing.py` use the output directory from
+  `evernote_export.get_output_dir()`, so `EVERNOTE_EXPORT_DIR` is honored.
+- Local notes are found by one shared function that skips `_manifest` and every
+  `*_attachments` folder: a `.json` attachment is never counted as a note.
+- A note sidecar that is not valid JSON is skipped, not a crash.
+- Notes are written by one shared function. When `get_note` returns no note
+  during repair, repair writes the same unreadable stub and manifest entry as
+  `export` (US-12) instead of only printing a message.
