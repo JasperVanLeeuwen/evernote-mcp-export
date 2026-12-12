@@ -248,8 +248,7 @@ class SecurityAndConfigTests(unittest.TestCase):
             os.makedirs(os.path.join(out_dir, "_manifest"), exist_ok=True)
             with open(os.path.join(out_dir, "_manifest", "notebooks.json"), "w", encoding="utf-8") as handle:
                 json.dump([{"notebookId": "nb1", "label": "Notebook", "stack": "Stack"}], handle)
-            with mock.patch.object(evernote_export, "OUT_DIR", out_dir), \
-                 mock.patch.object(evernote_export, "MCP", FakeMCP), \
+            with mock.patch.object(evernote_export, "MCP", FakeMCP), \
                  mock.patch.object(evernote_export, "get_access_token", return_value="token"), \
                  mock.patch.object(evernote_export, "get_output_dir", return_value=out_dir):
                 repair_missing.main()
@@ -298,8 +297,7 @@ class SecurityAndConfigTests(unittest.TestCase):
                 handle.write(b"hello")
             with open(os.path.join(out_dir, "Stack", "Notebook", "extra.json"), "w", encoding="utf-8") as handle:
                 json.dump({"id": "extra", "title": "Extra", "content": "body", "created": "2024-01-02T03:04:05", "resources": []}, handle)
-            with mock.patch.object(verify_export, "OUT", out_dir), \
-                 mock.patch.object(verify_export, "MAN", os.path.join(out_dir, "_manifest")), \
+            with mock.patch.object(evernote_export, "get_output_dir", return_value=out_dir), \
                  mock.patch.object(evernote_export, "MCP", FakeMCP), \
                  mock.patch.object(evernote_export, "get_access_token", return_value="token"), \
                  mock.patch.object(sys, "argv", ["verify_export.py", "--server"]):

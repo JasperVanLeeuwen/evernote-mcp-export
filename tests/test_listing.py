@@ -55,8 +55,7 @@ class ListingTests(unittest.TestCase):
         ServerMCP.empty_responses = {"nb1": 2}
         self.write_manifest("notebooks.json", NOTEBOOKS)
 
-        with mock.patch.object(evernote_export, "OUT_DIR", self.out), \
-             mock.patch.object(evernote_export, "get_output_dir", return_value=self.out), \
+        with mock.patch.object(evernote_export, "get_output_dir", return_value=self.out), \
              mock.patch.object(evernote_export, "MCP", ServerMCP), \
              mock.patch.object(evernote_export, "get_access_token", return_value="t"), \
              redirect_stdout(io.StringIO()):
@@ -82,8 +81,7 @@ class ListingTests(unittest.TestCase):
             f.write("<en-export><note><title>A</title></note></en-export>")
 
         out = io.StringIO()
-        with mock.patch.object(verify_export, "OUT", self.out), \
-             mock.patch.object(verify_export, "MAN", os.path.join(self.out, "_manifest")), \
+        with mock.patch.object(evernote_export, "get_output_dir", return_value=self.out), \
              mock.patch.object(evernote_export, "MCP", ServerMCP), \
              mock.patch.object(evernote_export, "get_access_token", return_value="t"), \
              mock.patch.object(sys, "argv", ["verify_export.py", "--server"]), \

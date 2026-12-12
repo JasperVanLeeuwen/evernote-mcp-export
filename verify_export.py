@@ -25,9 +25,7 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "evernote-export")
-MAN = os.path.join(OUT, "_manifest")
+import evernote_export as E
 
 
 def load(p):
@@ -45,20 +43,17 @@ def md5_file(path, buf=1 << 20):
 
 def main():
     server = "--server" in sys.argv
-    idx = load(os.path.join(MAN, "notes-index.json"))
-    idx_ids = {n.get("noteId") or n.get("guid") for n in idx}
+    out = E.get_output_dir()
+    man = os.path.join(out, "_manifest")
+    idx = load(os.path.join(man, "notes-index.json"))
+    idx_ids = {E._note_id(n) for n in idx}
 
-    json_files = [p for p in glob.glob(os.path.join(OUT, "**", "*.json"), recursive=True)
-                  if "_manifest" not in p]
-    enex_files = glob.glob(os.path.join(OUT, "**", "*.enex"), recursive=True)
+    notes = {E._note_id(d): (p, d) for p, d in E.iter_local_notes(out)}
+    json_files = [p for p, _ in notes.values()]
+    enex_files = list(E.iter_export_files(out, ".enex"))
     print(f"index={len(idx_ids)} notes  |  on disk: {len(json_files)} json, "
           f"{len(enex_files)} enex")
 
-    # ---------- load notes ----------
-    notes = {}
-    for p in json_files:
-        d = load(p)
-        notes[d.get("id") or d.get("noteId")] = (p, d)
     disk_ids = set(notes)
 
     # ---------- completeness: index <-> disk ----------
@@ -139,14 +134,13 @@ def main():
         for t in (d.get("tags") or []):
             if isinstance(t, dict) and t.get("id"):
                 used.add(t["id"])
-    flat = load(os.path.join(MAN, "tag-hierarchy.json"))["flat"]
-    mtags = {t.get("tagId") or t.get("id") for t in load(os.path.join(MAN, "tags.json"))}
+    flat = load(os.path.join(man, "tag-hierarchy.json"))["flat"]
+    mtags = {t.get("tagId") or t.get("id") for t in load(os.path.join(man, "tags.json"))}
     print(f"\n[tags] used-on-notes={len(used)} tags.json={len(mtags)} "
           f"hierarchy={len(flat)} used-but-missing-from-hierarchy={len(used - set(flat))}")
 
     # ---------- server reconciliation ----------
     if server:
-        import evernote_export as E
         m = E.MCP(E.get_access_token())
         m.initialize()
 
@@ -162,10 +156,10 @@ def main():
         for nid, (p, d) in notes.items():
             g = d.get("notebookId")
             disk_by_nb[g] = disk_by_nb.get(g, 0) + 1
-        nbs = load(os.path.join(MAN, "notebooks.json"))
+        nbs = load(os.path.join(man, "notebooks.json"))
         mism = 0
         for nb in nbs:
-            g = nb.get("notebookId") or nb.get("guid")
+            g = E._nb_id(nb)
             srv, dsk = total(f'nbGuid:"{g}"'), disk_by_nb.get(g, 0)
             if srv != dsk:
                 mism += 1
