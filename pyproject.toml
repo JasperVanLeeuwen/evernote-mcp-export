@@ -4,13 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evernote-mcp-export"
-version = "0.1.2"
+version = "0.2.0"
 description = "Export Evernote notes through the official MCP server"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "evernote-mcp-export contributors"}]
 license = {text = "MIT"}
 dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
 
 [project.scripts]
 evernote-export = "evernote_export:main"

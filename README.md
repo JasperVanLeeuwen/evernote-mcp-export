@@ -38,8 +38,10 @@ required — the venv just keeps the interpreter isolated.
 ```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-python -m pip install -e .
+python -m pip install -e .           # or -e ".[dev]" to also get pytest for the tests
 ```
+
+Run the tests with `python -m pytest` (they are offline and need no login).
 
 ## Usage
 
