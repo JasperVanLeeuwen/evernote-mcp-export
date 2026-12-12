@@ -48,8 +48,7 @@ Run the tests with `python -m pytest` (they are offline and need no login).
 You can run the project either as a console script or directly through the module:
 
 ```powershell
-.
-venv\Scripts\Activate.ps1
+.\venv\Scripts\Activate.ps1
 evernote-export login
 # or
 python evernote_export.py login
@@ -177,6 +176,10 @@ render as disabled checkboxes. Attachments are **copied** into the HTML tree and
 linked relatively, so the whole `evernote-export-html/` folder can be zipped and
 shared as-is. Re-runs skip notes whose HTML is already up-to-date (use `--force`
 to override).
+
+The converter only adds and overwrites; it never deletes. After `update --prune`
+or after notes were renamed or moved, pages for the old notes stay behind. For an
+exact copy, delete `evernote-export-html/` and convert again.
 
 Like the source export, the converted output is personal data and is git-ignored.
 The conversion is format-pluggable (a small `FORMATS` registry in
